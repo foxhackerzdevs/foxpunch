@@ -1,45 +1,28 @@
 # foxpunch
 
-**UDP relay for NAT hole-punching — proof of concept.**
+**Stateless UDP relay for NAT hole-punching — proof of concept.**
 
-FoxPunch is a lightweight UDP relay designed to help two peers behind NAT establish communication using a shared session ID. The relay forwards packets between the two registered peers without decrypting or inspecting their payloads.
+Routes UDP packets between two peers behind NAT using a session ID, without decrypting or inspecting the payload. Designed as the foundation for a Tailscale/WireGuard-style peer-to-peer tunnel: the relay helps peers exchange traffic while a direct path is established, and can eventually be bypassed once hole-punching succeeds.
 
-It is intended as a foundation for a Tailscale/WireGuard-style peer-to-peer tunnel, where the relay can assist with endpoint discovery and traffic forwarding until direct peer-to-peer connectivity is established.
+> **Status: proof of concept.** The core relay, session management, packet validation, configurable listening address, and session expiration are implemented. The encryption/PAKE handshake, active hole-punch probing, and high-performance batched I/O are still planned.
 
-> **Status: proof of concept.** The current implementation provides the core FOX9 packet parsing, session tracking, peer registration, and UDP relay logic. Encryption/PAKE, active hole-punch probing, and high-performance batched I/O are not implemented yet.
+## Features
 
-## Architecture
-
-The implementation is split into small components:
-
-```text
-src/
-├── main.rs       # Application entry point and UDP socket setup
-├── protocol.rs   # FOX9 packet format and parsing
-├── relay.rs      # UDP relay loop
-└── session.rs    # Peer/session state
-````
-
-The relay currently maintains a mapping between a session ID and two peer addresses:
-
-```text
-             ┌─────────────────┐
-             │    FoxPunch     │
-             │   UDP Relay     │
-             └────────┬────────┘
-                      │
-              session ID = N
-                 ┌────┴────┐
-                 │         │
-              peer A     peer B
-              NAT A      NAT B
-```
-
-The relay does not currently perform encryption or payload inspection.
+* UDP relay based on a 64-bit session ID
+* Two-peer session routing
+* Third-party session injection protection
+* Malformed packet rejection
+* Configurable UDP bind address
+* Automatic session expiration
+* Fixed 53-byte protocol header
+* No payload decryption or inspection by the relay
+* Async I/O using Tokio
+* Concurrent session storage using DashMap
+* Integration testing with real UDP sockets
 
 ## Wire format
 
-Every FOX9 packet begins with a fixed **53-byte header**:
+Each valid packet begins with a fixed **53-byte header**:
 
 | Field          |         Size |
 | -------------- | -----------: |
@@ -50,21 +33,36 @@ Every FOX9 packet begins with a fixed **53-byte header**:
 | Auth Tag       |     16 bytes |
 | **Total**      | **53 bytes** |
 
-The 24-byte nonce and 16-byte authentication tag are sized for the planned **XChaCha20-Poly1305** payload encryption.
+The 24-byte nonce and 16-byte authentication tag correspond to the requirements of **XChaCha20-Poly1305**.
 
-Encryption is **not implemented yet**. At the current stage, these fields are reserved as part of the protocol layout.
+Payload encryption is **not implemented yet**. The header is structured to accommodate the eventual encrypted protocol.
 
-The session ID is encoded as a big-endian `u64`.
+### Byte layout
 
-## Routing
+```text
+0                   4 5                 13                37                53
+┌───────────────────┬─┬─────────────────┬─────────────────┬─────────────────┐
+│    Magic FOX9     │T│   Session ID    │      Nonce      │    Auth Tag     │
+│      4 bytes      │1│     8 bytes     │    24 bytes     │    16 bytes     │
+└───────────────────┴─┴─────────────────┴─────────────────┴─────────────────┘
+                                                        Header = 53 bytes
+```
 
-For each session ID, the relay maintains at most two registered peers.
+## Routing model
+
+Each session is identified by a 64-bit session ID.
 
 ### 1. First peer
 
 The first valid packet received for a new session registers its source address as `peer_a`.
 
-The packet is not forwarded because no second peer is known yet.
+The packet is **not forwarded**, because no second peer is known yet.
+
+```text
+Peer A ────────► Relay
+                  │
+                  └── peer_a = A
+```
 
 ### 2. Second peer
 
@@ -72,183 +70,334 @@ When a packet arrives from a different address using the same session ID, that a
 
 The packet is immediately forwarded to `peer_a`.
 
-### 3. Established session
-
-Once both peers are registered:
-
 ```text
-peer_a ──────► relay ──────► peer_b
-peer_b ──────► relay ──────► peer_a
+Peer A ────────► Relay
+                  │
+                  └── peer_a = A
+
+Peer B ────────► Relay ────────► Peer A
+                  │
+                  └── peer_b = B
 ```
 
-Packets from either registered peer are forwarded to the other.
+### 3. Established session
+
+Once both peers are registered, packets are forwarded between them.
+
+```text
+Peer A ◄────────► Relay ◄────────► Peer B
+```
+
+The relay does not need to understand the application payload.
 
 ### 4. Third-party packets
 
-A packet from an address that is neither `peer_a` nor `peer_b` is silently ignored.
-
-This prevents an unrelated host from injecting packets into an established session simply by knowing its session ID.
-
-### 5. Malformed packets
-
-Packets are discarded when:
-
-* they are shorter than the 53-byte header;
-* their magic bytes are not `FOX9`.
-
-Malformed packets do not terminate the relay loop or disturb existing sessions.
-
-## Concurrency and locking
-
-The current relay loop is intentionally serial.
-
-Session state is accessed through `DashMap`, but the map entry guard is explicitly dropped before the asynchronous `send_to()` operation.
-
-This is important because a `DashMap` entry guard holds an internal shard lock. Holding that guard across an `.await` would become problematic once packet processing is made concurrent.
-
-The current flow is therefore:
+A third address attempting to use an established session is rejected.
 
 ```text
-receive packet
-      │
-      ▼
-parse packet
-      │
-      ▼
-update session state
-      │
-      ▼
-determine destination
-      │
-      ▼
-release DashMap guard
-      │
-      ▼
-await UDP send
+Peer C ────────► Relay
+                  │
+                  └── ignored
 ```
 
-Per-packet concurrency can be introduced later, provided this lock-scoping property is preserved.
+This prevents an arbitrary third party from injecting packets into an existing two-peer session simply by knowing its session ID.
+
+## Session expiration
+
+Sessions are temporary.
+
+Inactive sessions expire after the configured session timeout, allowing their entries to be removed and preventing the session table from growing indefinitely.
+
+The current timeout is exposed by the server at startup.
+
+```text
+FOX9 Relay
+Listening on 0.0.0.0:8080
+Session timeout: <N> seconds
+```
 
 ## Usage
 
-Build the release binary:
+### Build
 
 ```bash
 cargo build --release
 ```
 
-Run the relay:
+The resulting binary is:
+
+```text
+target/release/foxpunch
+```
+
+### Run with the default address
 
 ```bash
 ./target/release/foxpunch
 ```
 
-The current implementation listens on:
+The default listening address is:
 
 ```text
 0.0.0.0:8080
 ```
 
-The bind address and port are currently hardcoded.
+### Specify a different address
 
-On startup, FoxPunch prints:
+Use `--listen` to configure the UDP bind address:
+
+```bash
+./target/release/foxpunch --listen 0.0.0.0:9000
+```
+
+For a specific interface:
+
+```bash
+./target/release/foxpunch --listen 192.168.1.10:8080
+```
+
+IPv6 addresses can also be supplied when supported by the host:
+
+```bash
+./target/release/foxpunch --listen '[::]:8080'
+```
+
+### Help
+
+```bash
+./target/release/foxpunch --help
+```
+
+Example:
 
 ```text
-FOX9 Relay listening on 0.0.0.0:8080
+Usage:
+  ./target/release/foxpunch [--listen <ADDRESS>]
+
+Options:
+  --listen <ADDRESS>   UDP bind address (default: 0.0.0.0:8080)
+  -h, --help            Show this help
 ```
 
 ## Testing
 
-The repository includes a Python integration test using real UDP sockets:
+The repository contains an integration-style Python test that communicates with a running relay using actual UDP sockets.
+
+Start the relay:
 
 ```bash
 cargo build --release
-./target/release/foxpunch
+./target/release/foxpunch &
 ```
 
-In another terminal:
+Then run:
 
 ```bash
 python3 tests/test_relay.py
 ```
 
-The test creates multiple UDP peers and verifies:
+The test verifies:
 
-* first-peer registration is not forwarded;
-* the second peer is registered correctly;
-* packets are forwarded bidirectionally;
-* a third-party peer cannot inject packets into an established session;
-* malformed packets are ignored;
-* the relay continues operating after malformed traffic.
+* First-peer registration does not forward the packet
+* Second-peer registration is forwarded to the first peer
+* Established sessions forward packets bidirectionally
+* Third-party injection is rejected
+* Invalid magic bytes are rejected
+* Malformed packets do not crash the relay
+* The established session continues working after malformed traffic
+* Session behavior works through real UDP sockets rather than mocked interfaces
 
-The test exercises the running relay through actual UDP sockets rather than testing the routing logic only through isolated functions.
+## Architecture
+
+The implementation is separated into protocol, session, and relay components:
+
+```text
+src/
+├── main.rs
+├── protocol.rs
+├── relay.rs
+└── session.rs
+```
+
+### `main.rs`
+
+Responsible for:
+
+* Command-line argument parsing
+* Configurable bind address
+* UDP socket creation
+* Server startup
+
+### `protocol.rs`
+
+Responsible for:
+
+* FOX9 packet format
+* Header parsing
+* Packet validation
+* Fixed header layout
+
+### `session.rs`
+
+Responsible for:
+
+* Peer registration
+* Session state
+* Session expiration
+* Session timeout handling
+
+### `relay.rs`
+
+Responsible for:
+
+* Receiving UDP packets
+* Looking up sessions
+* Determining the destination peer
+* Forwarding packets
+* Maintaining the relay loop
+
+## Design goals
+
+foxpunch is intentionally designed around a small relay responsibility.
+
+The relay should eventually know only enough to:
+
+1. Identify the protocol.
+2. Identify the session.
+3. Authenticate/validate the packet metadata.
+4. Determine the other peer.
+5. Forward the packet.
+
+It should **not** need to decrypt application data.
+
+The intended architecture is:
+
+```text
+                 ┌──────────────────┐
+                 │   FOX9 Relay     │
+                 │                  │
+                 │ Session routing  │
+                 │ Packet forwarding│
+                 └────────┬─────────┘
+                          │
+              ┌───────────┴───────────┐
+              │                       │
+           Peer A                   Peer B
+          behind NAT               behind NAT
+              │                       │
+              └──── direct P2P ───────┘
+                    (eventually)
+```
+
+The relay therefore acts primarily as a fallback/bootstrap mechanism rather than the permanent data path.
 
 ## Current limitations
 
 This is still a proof of concept.
 
-The following are intentionally not implemented yet:
+### Encryption
 
-* payload encryption;
-* authentication;
-* PAKE handshake;
-* ephemeral X25519 key exchange;
-* active NAT hole-punch probing;
-* direct-path detection;
-* relay fallback/teardown;
-* configurable bind address and port;
-* session expiration/timeout;
-* resource limits;
-* rate limiting;
-* persistent/session authentication;
-* IPv6-specific relay handling;
-* concurrent packet workers;
-* batched UDP syscalls.
+The protocol header has space for an XChaCha20-Poly1305 nonce and authentication tag, but payload encryption is not implemented yet.
 
-The current session table also has no expiration mechanism, so sessions can remain in memory indefinitely.
+### Authentication
+
+The current relay uses session IDs and source addresses for routing. It does not yet implement cryptographic peer authentication.
+
+### NAT traversal
+
+The relay currently forwards packets but does not actively coordinate or probe NAT mappings.
+
+### Direct peer-to-peer fallback
+
+Peers cannot yet automatically determine that a direct path is available and stop using the relay.
+
+### Performance
+
+The current implementation uses a straightforward asynchronous receive/forward loop.
+
+It does not yet implement:
+
+* `recvmmsg`
+* `sendmmsg`
+* Batched packet processing
+* CPU-pinned workers
+* Multi-worker packet routing
+
+These are deliberately deferred until the protocol and session semantics are stable.
+
+## Security considerations
+
+The current implementation should **not** be considered production-ready.
+
+In particular:
+
+* Session IDs are not currently cryptographically authenticated.
+* The relay does not provide end-to-end encryption yet.
+* Session IDs should eventually be unpredictable and authenticated.
+* Rate limiting is not yet implemented.
+* Resource-exhaustion protections need further work.
+* There is currently no authentication/authorization layer for creating sessions.
+
+The third-party source-address check prevents a basic established-session injection scenario, but it is **not a substitute for cryptographic authentication**.
 
 ## Roadmap
 
-### Protocol and security
+### Protocol and cryptography
 
-* [ ] SPAKE2 or equivalent PAKE handshake
+* [ ] SPAKE2-based authentication/PAKE
 * [ ] Ephemeral X25519 key exchange
 * [ ] XChaCha20-Poly1305 payload encryption
-* [ ] Packet authentication and replay protection
-* [ ] Session expiration and cleanup
+* [ ] Cryptographic packet authentication
+* [ ] Replay protection
+* [ ] Secure session ID generation
 
 ### NAT traversal
 
 * [ ] Public endpoint discovery
-* [ ] Active hole-punch probing
-* [ ] Direct-path confirmation
+* [ ] Active UDP hole-punch probing
+* [ ] Direct-path detection
 * [ ] Automatic relay fallback
-* [ ] Relay teardown after successful direct connection
+* [ ] Relay shutdown after successful P2P establishment
 
-### Configuration
+### Relay
 
-* [ ] Configurable bind address
-* [ ] Configurable port
-* [ ] Configuration file / CLI arguments
-* [ ] Runtime limits
+* [x] UDP packet reception
+* [x] Session-based routing
+* [x] Two-peer session model
+* [x] Third-party injection rejection
+* [x] Malformed packet rejection
+* [x] Configurable bind address/port
+* [x] Session expiration
+* [ ] Rate limiting
+* [ ] Resource limits
+* [ ] Improved session lifecycle management
 
 ### Performance
 
 * [ ] Per-packet concurrency
-* [ ] `recvmmsg` / `sendmmsg` batched I/O
+* [ ] `recvmmsg`/`sendmmsg`
+* [ ] Batched I/O
 * [ ] CPU-pinned workers
 * [ ] Performance benchmarks
-* [ ] Large-scale session testing
+* [ ] High-throughput load testing
+
+### Operational tooling
+
+* [ ] Configuration file
+* [ ] Structured logging
+* [ ] Metrics
+* [ ] Health/status endpoint
+* [ ] Graceful shutdown
+* [ ] systemd service
+* [ ] Container image
 
 ## Project status
 
-Current release:
+**Current version:** `0.2.0`
 
-```text
-v0.2.0
-```
+**Stage:** Proof of concept
 
-The `v0.2.0` codebase separates protocol parsing, session management, and relay logic into dedicated Rust modules while retaining the original FOX9 routing behavior.
+The current release establishes the basic FOX9 relay and session-routing architecture. The next major development phase is cryptographic protocol design and NAT traversal rather than additional relay functionality.
 
 ## License
 
