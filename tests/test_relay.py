@@ -1,66 +1,165 @@
 import socket
 import struct
+import subprocess
 import time
 
 RELAY = ("127.0.0.1", 8080)
 MAGIC = b"FOX9"
 
-def make_packet(session_id, payload=b""):
-    header = MAGIC + bytes([0x02])
+REGISTER = 0x01
+DATA = 0x02
+CLOSE = 0x03
+
+
+def make_packet(session_id, packet_type, payload=b""):
+    header = MAGIC + bytes([packet_type])
     header += struct.pack(">Q", session_id)
     header += b"\x00" * 24
     header += b"\x00" * 16
+
     assert len(header) == 53
+
     return header + payload
+
 
 SESSION_ID = 0x1122334455667788
 
-peer_a = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-peer_a.bind(("127.0.0.1", 0)); peer_a.settimeout(2)
-peer_b = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-peer_b.bind(("127.0.0.1", 0)); peer_b.settimeout(2)
 
-peer_a.sendto(make_packet(SESSION_ID, b"HELLO_FROM_A_1"), RELAY)
-time.sleep(0.2)
+def make_socket():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.settimeout(2)
+    return sock
+
+
+peer_a = make_socket()
+peer_b = make_socket()
+peer_c = make_socket()
+
+peer_a.sendto(
+    make_packet(SESSION_ID, REGISTER),
+    RELAY,
+)
+
+time.sleep(0.1)
+
 try:
     peer_b.recvfrom(2048)
-    print("FAIL: peer_b received registration packet")
+    print("FAIL: registration packet was forwarded")
 except socket.timeout:
     print("OK: registration packet not forwarded")
 
-peer_b.sendto(make_packet(SESSION_ID, b"HELLO_FROM_B_1"), RELAY)
-time.sleep(0.2)
-try:
-    data, _ = peer_a.recvfrom(2048)
-    print(f"OK: peer_a received forwarded packet, payload={data[53:]}")
-except socket.timeout:
-    print("FAIL: peer_a received nothing")
 
-peer_a.sendto(make_packet(SESSION_ID, b"DATA_FROM_A_2"), RELAY)
-time.sleep(0.2)
-try:
-    data, _ = peer_b.recvfrom(2048)
-    print(f"OK: peer_b received forwarded packet, payload={data[53:]}")
-except socket.timeout:
-    print("FAIL: peer_b received nothing")
+peer_b.sendto(
+    make_packet(SESSION_ID, REGISTER),
+    RELAY,
+)
 
-peer_c = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-peer_c.bind(("127.0.0.1", 0)); peer_c.settimeout(1)
-peer_c.sendto(make_packet(SESSION_ID, b"INJECTED"), RELAY)
-time.sleep(0.2)
+time.sleep(0.1)
+
 try:
     peer_a.recvfrom(2048)
-    print("FAIL: injected packet reached peer_a")
+    print("FAIL: second registration packet was forwarded")
 except socket.timeout:
-    print("OK: third-party injection correctly ignored")
+    print("OK: second registration packet not forwarded")
 
-bad_pkt = b"XXXX" + b"\x00" * 49
-peer_a.sendto(bad_pkt, RELAY)
-time.sleep(0.2)
-peer_a.sendto(make_packet(SESSION_ID, b"STILL_ALIVE"), RELAY)
-time.sleep(0.2)
+
+peer_a.sendto(
+    make_packet(SESSION_ID, DATA, b"HELLO_FROM_A"),
+    RELAY,
+)
+
+try:
+    data, address = peer_b.recvfrom(2048)
+
+    assert data[53:] == b"HELLO_FROM_A"
+
+    print(
+        f"OK: A -> B forwarded, "
+        f"payload={data[53:]!r}"
+    )
+except socket.timeout:
+    print("FAIL: A -> B forwarding failed")
+
+
+peer_b.sendto(
+    make_packet(SESSION_ID, DATA, b"HELLO_FROM_B"),
+    RELAY,
+)
+
+try:
+    data, address = peer_a.recvfrom(2048)
+
+    assert data[53:] == b"HELLO_FROM_B"
+
+    print(
+        f"OK: B -> A forwarded, "
+        f"payload={data[53:]!r}"
+    )
+except socket.timeout:
+    print("FAIL: B -> A forwarding failed")
+
+
+peer_c.sendto(
+    make_packet(SESSION_ID, DATA, b"INJECTED"),
+    RELAY,
+)
+
+try:
+    peer_a.recvfrom(2048)
+    print("FAIL: third-party packet reached A")
+except socket.timeout:
+    print("OK: third-party injection rejected")
+
+
+bad_packets = [
+    b"",
+    b"XXXX" + b"\x00" * 49,
+    MAGIC + b"\x99" + b"\x00" * 48,
+    MAGIC + bytes([DATA]) + b"\x00" * 48,
+]
+
+for packet in bad_packets:
+    peer_a.sendto(packet, RELAY)
+
+time.sleep(0.1)
+
+peer_a.sendto(
+    make_packet(SESSION_ID, DATA, b"STILL_ALIVE"),
+    RELAY,
+)
+
 try:
     data, _ = peer_b.recvfrom(2048)
-    print(f"OK: relay survived bad-magic packet, payload={data[53:]}")
+
+    assert data[53:] == b"STILL_ALIVE"
+
+    print("OK: relay survived malformed packets")
 except socket.timeout:
-    print("FAIL: relay stopped responding after bad-magic packet")
+    print("FAIL: relay stopped responding")
+
+
+peer_a.sendto(
+    make_packet(SESSION_ID, CLOSE),
+    RELAY,
+)
+
+time.sleep(0.1)
+
+peer_b.sendto(
+    make_packet(SESSION_ID, DATA, b"AFTER_CLOSE"),
+    RELAY,
+)
+
+try:
+    peer_a.recvfrom(2048)
+    print("FAIL: closed session still forwarded data")
+except socket.timeout:
+    print("OK: CLOSE terminated session")
+
+
+peer_a.close()
+peer_b.close()
+peer_c.close()
+
+print("All relay tests completed.")
