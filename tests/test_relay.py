@@ -1,9 +1,19 @@
 import socket
 import struct
 import subprocess
+import sys
 import time
 
-RELAY = ("127.0.0.1", 8080)
+# Usage: python tests/test_relay.py [PORT]   (a relay must already be listening on 127.0.0.1:PORT)
+RELAY = ("127.0.0.1", int(sys.argv[1]) if len(sys.argv) > 1 else 8080)
+
+failures = []
+
+
+def fail(message):
+    print("FAIL: " + message)
+    failures.append(message)
+
 MAGIC = b"FOX9"
 
 REGISTER = 0x01
@@ -45,7 +55,7 @@ time.sleep(0.1)
 
 try:
     peer_b.recvfrom(2048)
-    print("FAIL: registration packet was forwarded")
+    fail("registration packet was forwarded")
 except socket.timeout:
     print("OK: registration packet not forwarded")
 
@@ -59,7 +69,7 @@ time.sleep(0.1)
 
 try:
     peer_a.recvfrom(2048)
-    print("FAIL: second registration packet was forwarded")
+    fail("second registration packet was forwarded")
 except socket.timeout:
     print("OK: second registration packet not forwarded")
 
@@ -79,7 +89,7 @@ try:
         f"payload={data[53:]!r}"
     )
 except socket.timeout:
-    print("FAIL: A -> B forwarding failed")
+    fail("A -> B forwarding failed")
 
 
 peer_b.sendto(
@@ -97,7 +107,7 @@ try:
         f"payload={data[53:]!r}"
     )
 except socket.timeout:
-    print("FAIL: B -> A forwarding failed")
+    fail("B -> A forwarding failed")
 
 
 peer_c.sendto(
@@ -107,7 +117,7 @@ peer_c.sendto(
 
 try:
     peer_a.recvfrom(2048)
-    print("FAIL: third-party packet reached A")
+    fail("third-party packet reached A")
 except socket.timeout:
     print("OK: third-party injection rejected")
 
@@ -136,7 +146,7 @@ try:
 
     print("OK: relay survived malformed packets")
 except socket.timeout:
-    print("FAIL: relay stopped responding")
+    fail("relay stopped responding")
 
 
 peer_a.sendto(
@@ -153,7 +163,7 @@ peer_b.sendto(
 
 try:
     peer_a.recvfrom(2048)
-    print("FAIL: closed session still forwarded data")
+    fail("closed session still forwarded data")
 except socket.timeout:
     print("OK: CLOSE terminated session")
 
@@ -162,4 +172,8 @@ peer_a.close()
 peer_b.close()
 peer_c.close()
 
-print("All relay tests completed.")
+if failures:
+    print(f"{len(failures)} check(s) FAILED")
+    sys.exit(1)
+
+print("All relay tests passed.")

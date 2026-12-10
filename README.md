@@ -68,14 +68,14 @@ Peer A ────────► Relay
 
 When a packet arrives from a different address using the same session ID, that address becomes `peer_b`.
 
-The packet is immediately forwarded to `peer_a`.
+The packet is **not forwarded**: only `Data` packets are ever relayed. Both peers then send `Data` to the relay, which passes it to the other one.
 
 ```text
 Peer A ────────► Relay
                   │
                   └── peer_a = A
 
-Peer B ────────► Relay ────────► Peer A
+Peer B ────────► Relay
                   │
                   └── peer_b = B
 ```
@@ -108,13 +108,31 @@ Sessions are temporary.
 
 Inactive sessions expire after the configured session timeout, allowing their entries to be removed and preventing the session table from growing indefinitely.
 
-The current timeout is exposed by the server at startup.
+The default timeout is 60 seconds; change it with `--session-timeout <SECONDS>`. A session that has gone idle is treated as gone even before the periodic sweep removes it, so peers that reconnect after an idle period start a fresh session rather than reviving the old one with its stale addresses.
+
+The settings are printed at startup.
 
 ```text
 FOX9 Relay
 Listening on 0.0.0.0:8080
 Session timeout: <N> seconds
+Session limit: <N>
+Sessions per address: <N>
 ```
+
+---
+
+## Resource limits
+
+Every `Register` packet with a new session ID creates a session, and a session costs about **108 bytes** of memory (measured). Without limits, one ordinary address sending a few hundred thousand 53-byte packets per second could grow the table by hundreds of megabytes within the 60-second timeout.
+
+* `--max-sessions <N>` (default 100000, about 11 MB): once the table is full, `Register` packets for new sessions are ignored. Existing sessions keep working.
+* `--max-sessions-per-ip <N>` (default 128): one source IP address cannot create more than this many sessions.
+* `0` disables a limit.
+
+The limits bound memory; they do not make the relay immune to a denial of service. While the table is full of someone else's sessions, new sessions are refused until those expire. UDP source addresses can be forged, which defeats the per-address limit; closing that gap needs the relay to validate source addresses before creating a session, which is a protocol change (see the roadmap). Refusals are counted and reported on stderr at each sweep.
+
+Packets larger than 2048 bytes are dropped, not forwarded truncated.
 
 ## Usage
 
@@ -172,40 +190,35 @@ Example:
 
 ```text
 Usage:
-  ./target/release/foxpunch [--listen <ADDRESS>]
+  ./target/release/foxpunch [OPTIONS]
 
 Options:
-  --listen <ADDRESS>   UDP bind address (default: 0.0.0.0:8080)
-  -h, --help            Show this help
+  --listen <ADDRESS>            UDP bind address (default: 0.0.0.0:8080)
+  --max-sessions <N>            Most sessions held at once, 0 = unlimited (default: 100000)
+  --max-sessions-per-ip <N>     Most sessions one IP address may create, 0 = unlimited (default: 128)
+  --session-timeout <SECONDS>   Idle time before a session is dropped (default: 60)
+  -h, --help                    Show this help
 ```
 
 ## Testing
 
-The repository contains an integration-style Python test that communicates with a running relay using actual UDP sockets.
+```bash
+cargo test
+```
 
-Start the relay:
+This runs the unit tests and the end-to-end tests in `tests/relay.rs`, which start a relay on an ephemeral port and talk to it over real UDP sockets. They cover forwarding, third-party injection, `Close` handling, malformed and oversized packets, the session and per-address limits, expiry and the sweep, and a peer that disappears mid-session.
+
+Two tests named `known_limitation_*` pin behaviour that cannot be fixed without authentication: a peer that changes address cannot rejoin a live session, and whoever registers second gets the second slot. They exist so that changing this is a deliberate decision.
+
+`tests/test_relay.py` is a manual smoke test against an already running relay. It exits non-zero if any check fails:
 
 ```bash
 cargo build --release
-./target/release/foxpunch &
+./target/release/foxpunch --listen 127.0.0.1:8080 &
+python3 tests/test_relay.py        # or: python3 tests/test_relay.py <PORT>
 ```
 
-Then run:
-
-```bash
-python3 tests/test_relay.py
-```
-
-The test verifies:
-
-* First-peer registration does not forward the packet
-* Second-peer registration is forwarded to the first peer
-* Established sessions forward packets bidirectionally
-* Third-party injection is rejected
-* Invalid magic bytes are rejected
-* Malformed packets do not crash the relay
-* The established session continues working after malformed traffic
-* Session behavior works through real UDP sockets rather than mocked interfaces
+---
 
 ## Architecture
 
@@ -214,19 +227,25 @@ The implementation is separated into protocol, session, and relay components:
 ```text
 src/
 ├── main.rs
+├── lib.rs
 ├── protocol.rs
 ├── relay.rs
 └── session.rs
+tests/
+├── relay.rs
+└── test_relay.py
 ```
 
 ### `main.rs`
 
 Responsible for:
 
-* Command-line argument parsing
-* Configurable bind address
-* UDP socket creation
+* Command-line argument parsing (bind address, limits, timeout)
 * Server startup
+
+### `lib.rs`
+
+Exposes `RelayServer` and `RelayConfig` so the relay can be started, and tested, on any address.
 
 ### `protocol.rs`
 
@@ -242,19 +261,19 @@ Responsible for:
 Responsible for:
 
 * Peer registration
-* Session state
+* Session state and owner address
 * Session expiration
-* Session timeout handling
 
 ### `relay.rs`
 
 Responsible for:
 
-* Receiving UDP packets
+* Receiving UDP packets (and surviving receive errors)
 * Looking up sessions
+* Session and per-address limits
 * Determining the destination peer
 * Forwarding packets
-* Maintaining the relay loop
+* Sweeping expired sessions
 
 ## Design goals
 
@@ -334,11 +353,16 @@ In particular:
 * Session IDs are not currently cryptographically authenticated.
 * The relay does not provide end-to-end encryption yet.
 * Session IDs should eventually be unpredictable and authenticated.
-* Rate limiting is not yet implemented.
-* Resource-exhaustion protections need further work.
+* Packet rate is not limited. Session counts are capped (see Resource limits), but a flood can still fill the table and block new sessions until it expires.
 * There is currently no authentication/authorization layer for creating sessions.
 
-The third-party source-address check prevents a basic established-session injection scenario, but it is **not a substitute for cryptographic authentication**.
+The third-party source-address check prevents a basic established-session injection scenario, but it is **not a substitute for cryptographic authentication**. Concretely, as tested against this relay:
+
+* **Whoever knows a session ID and registers before the second legitimate peer takes that peer's place.** That attacker receives the first peer's traffic and can answer as the second; the real second peer is silently ignored.
+* **A peer whose address changes (for example a NAT rebinding) cannot rejoin a live session.** The relay cannot tell it from an attacker, so the old address stays until the session expires.
+* **Forged source addresses defeat the address check.** An attacker who knows the session ID and a peer's address can inject `Data` or end the session. Without knowing any session, an attacker can register a victim's forged address as the second peer and have the relay deliver the attacker's own packets to the victim. This is reflection, not amplification: the bytes out never exceed the bytes in.
+
+The unused 40 header bytes (a 24-byte nonce and a 16-byte tag) are where authentication is meant to go.
 
 ## Roadmap
 
@@ -369,7 +393,8 @@ The third-party source-address check prevents a basic established-session inject
 * [x] Configurable bind address/port
 * [x] Session expiration
 * [ ] Rate limiting
-* [ ] Resource limits
+* [x] Session and per-address limits
+* [ ] Source-address validation before a session is created
 * [ ] Improved session lifecycle management
 
 ### Performance
